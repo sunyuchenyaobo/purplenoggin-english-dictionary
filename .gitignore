@@ -1,0 +1,10 @@
+# Local runtime data & build artifacts
+ecdict.db
+ecdict.csv
+lemma.en.txt
+ecdict_master.zip
+audio_cache/
+vocab_history.md
+HoverDict.exe
+*.tmp
+*.log
