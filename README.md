@@ -91,27 +91,54 @@
 
 ---
 
-## 🤝 欢迎提 PR / Commit（特别是 macOS 与 Linux 版本！）
+## 🍎 macOS 用户怎么用？（喂嘴里版：复制发给你的 AI Agent 现写现调）
 
-作者主力环境为 Windows，目前没有 Mac 真机来开发和实测 macOS 原生版本。**如果你使用 Mac 或 Linux，非常欢迎直接 Fork、提交 Commit 并发起 Pull Request！**
+> **先说大实话**：作者主力机是 Windows，手头没有 Mac 真机来编译和调测触控板、屏幕录制与辅助功能权限，所以仓库里没有硬塞一份没测过的 Mac 成品代码。  
+> **但你完全不用从零折腾**——直接把下面这段 **Prompt 复制发给你的 AI Agent**（Antigravity / Claude Code / Codex / Cursor 等），让它照着本仓库的 Windows 版逻辑和离线词库，在你的 Mac 上直接给你现写一个原生 Swift 版。
+>
+> ⚠️ **提前打个预防针**：桌面端触控板手势 + 跨应用取词涉及系统权限和手感，**Agent 一次性写出来可能不会 100% 顺手**（比如双指触发太慢/太灵敏、滚屏偶尔误触、卡片样式不够好看）。**完全正常！** 跑起来之后你边用边跟 Agent 微调两三轮，就能调成完全贴合你手感的专属版本。调顺手了也欢迎直接提 PR / Commit 贡献给后面的 Mac 用户！
 
-### macOS 原生版参考实现蓝图（给贡献者 / AI Agent）
+### 一键复制发给你的 AI Agent（macOS 专用 Prompt）
 
-如果你想做一个同等极致轻量的 macOS 版本（推荐放到仓库根目录的 `macos/` 下，使用 Swift / SwiftPM，不影响现有 Windows 构建）：
+```text
+请帮我参考这个 GitHub 仓库（https://github.com/sunyuchenyaobo/purplenoggin-english-dictionary），在我的 Mac 上从零构建一个原生轻量版「purplenoggin English Dictionary」（推荐用 Swift / SwiftPM，放在仓库的 macos/ 目录下，不要装 Electron）。
 
-1. **离线词库完全复用**：直接共用根目录 `build_db.py` 生成的 `ecdict.db`（macOS 系统自带 `libsqlite3.dylib`，无需第三方依赖）。
-2. **双指轻放触控板触发**：监听触控板多点触控状态（如 `MultitouchSupport.framework` 或触控事件），判定「2 指接触 + 位移小于阈值 + 持续 ≥150ms」触发，手指抬起即隐藏；同时提供菜单栏开关切到「悬停 0.5 秒自动查词」兼容外接鼠标。
-3. **屏幕中英取词**：
-   - 优先通过 macOS Accessibility API（`AXUIElement`）获取光标下文本；
-   - 兜底截取光标周围小图，调用 macOS 原生 **Vision 框架（`VNRecognizeTextRequest`）** 做离线中英混排 OCR（无需额外安装语言包）。
-4. **无焦点悬浮卡 & 美音朗读**：
-   - 使用 `NSPanel`（`.nonactivatingPanel` + `.floating`）在光标旁弹出，不抢当前窗口焦点；
-   - 复用有道美音接口 + 本地 `audio_cache/` 缓存，离线自动回落 `AVSpeechSynthesizer`（或系统 `say`）。
-5. **权限说明**：在 `macos/README.md` 写明需要授予的「辅助功能（Accessibility）」与「屏幕录制（Screen Recording）」权限。
+核心体验必须和仓库里的 Windows 版（HoverDict.cs）对齐：
+1. 触发方式：
+   - 默认模式：鼠标指到屏幕任意中文或英文上，两根手指轻放在 Mac 触控板上静止约 0.15 秒，立即弹出悬浮词典卡并自动朗读美式英文发音；手指抬起或移开鼠标，卡片立刻消失。正常双指上下滚动页面时绝对不能误触。
+   - 备选模式（外接鼠标用户）：菜单栏可切换为「鼠标停顿 0.5 秒自动查词」。
+   - 全局快捷键（如 Option+Q）一键暂停/恢复；菜单栏图标支持开关自动朗读、切换模式、打开生词本 vocab_history.md、退出。
+2. 词库与中英双向逻辑（直接复用仓库）：
+   - 先克隆仓库并运行 `python3 build_db.py` 生成离线词库 `ecdict.db`，Swift 端直接用 macOS 系统自带的 `libsqlite3` 查询（英→中毫秒离线查询 + lemmas 词形还原）。
+   - 参考 `HoverDict.cs` 的取词与查词策略：
+     * 悬停英文：查离线 `ecdict.db`（支持词形还原、复合词/文件名/驼峰词按鼠标水平位置定位子词），显示音标、释义、原型、考纲标签，并朗读美式英文。
+     * 悬停中文：优先请求有道汉英 suggest，失败回落 Google 翻译并做内存缓存；如果译文是单个英文词，再去本地 `ecdict.db` 补全音标和释义；同样朗读对应的英文发音！
+3. macOS 底层技术栈建议：
+   - 触控板双指轻放检测：通过 macOS `MultitouchSupport.framework`（私有框架动态加载）或触控事件读取实时触点数和坐标位移，区分「双指静止」与「双指滚动」。
+   - 屏幕取词双引擎：优先用 Accessibility API (`AXUIElement`) 取光标下文本；拿不到时截取光标附近小图，调用 macOS 原生 Vision 框架 (`VNRecognizeTextRequest`，设置中英文识别 `["zh-Hans", "en-US"]`) 离线 OCR，按光标坐标命中最近词。
+   - 无焦点悬浮卡：使用 `NSPanel`（`.nonactivatingPanel` + `.floating` + 暗色圆角卡片），弹出时不抢当前窗口焦点。
+   - 美音朗读：优先下载有道美音 MP3 并缓存到本地 `audio_cache/` 用 `AVAudioPlayer` 播放，断网或超时自动降级到 `AVSpeechSynthesizer`（en-US）离线朗读。
+4. 交付要求：
+   - 帮我编译、打包成可运行的 macOS App（或菜单栏二进制），并明确告诉我需要去「系统设置 → 隐私与安全性」里勾选哪两项权限（「辅助功能」和「屏幕录制」）。
+   - 启动后陪我一起做一次实测（分别指一个英文词和一个中文词），如果触发手感、OCR 精准度或窗口样式不理想，再帮我迭代微调。
+```
+
+### 跑起来之后的常用微调话术（直接复制跟你的 Agent 说）
+- **感觉触发太慢 / 太容易误触**：「把双指静止触发时间从 150ms 改成 100ms（或 200ms），双指滚屏位移判定阈值调严/调宽一点。」
+- **滚网页时偶尔弹窗**：「双指刚放上去的前 150ms 内只要纵向位移超过阈值，就锁定本次接触不再弹窗，直到两根手指完全抬起再重置。」
+- **中文取词太短或太长**：「调整 OCR 中文滑窗候选逻辑，优先匹配 2~4 字常见词组，参考 `HoverDict.cs` 里的 `BuildChineseWindowCandidates`。」
+- **想开机自启**：「帮我把这个 App 加到 macOS 的登录项（Login Items / LaunchAgent）里，开机自动在菜单栏静默启动。」
+
+---
+
+## 🤝 欢迎提 PR / Commit（macOS / Linux / 更多机型）
+
+如果你已经用上面的 Prompt 在 Mac（或 Linux）上调出了顺手的版本，非常欢迎直接 Fork、提交 Commit 并发起 Pull Request！
 
 ### 提 PR 小贴士
 - 保持单平台目录独立（例如 `macos/`、`linux/`），不要破坏现有 Windows 一键编译脚本 `build.ps1`。
 - PR 描述里请注明你**实测通过的系统版本与设备**（例如 `macOS 15.x / M3 MacBook Air` 或 `Windows 11 ARM64`）。
+- 在 `macos/README.md` 写明编译命令与「辅助功能 / 屏幕录制」权限开启步骤即可。
 - 也欢迎提交 Windows 兼容性修复、新词库源、快捷键自定义、发音引擎优化等任意改进。
 
 ---
