@@ -70,7 +70,7 @@
 
 1. **克隆仓库**：
    ```powershell
-   git clone https://github.com/sunyuchenyaobo/purplenoggin-english-dictionary.git "$HOME\purplenoggin-english-dictionary"
+   git clone https://github.com/purplenoggin/purplenoggin-english-dictionary.git "$HOME\purplenoggin-english-dictionary"
    cd "$HOME\purplenoggin-english-dictionary"
    ```
 2. **下载 ECDICT 词库并生成本地离线数据库 `ecdict.db`**（约 10–30 秒，~58 MB）：
@@ -101,7 +101,7 @@
 ### 一键复制发给你的 AI Agent（macOS 专用 Prompt）
 
 ```text
-请帮我参考这个 GitHub 仓库（https://github.com/sunyuchenyaobo/purplenoggin-english-dictionary），在我的 Mac 上从零构建一个原生轻量版「purplenoggin English Dictionary」（推荐用 Swift / SwiftPM，放在仓库的 macos/ 目录下，不要装 Electron）。
+请帮我参考这个 GitHub 仓库（https://github.com/purplenoggin/purplenoggin-english-dictionary），在我的 Mac 上从零构建一个原生轻量版「purplenoggin English Dictionary」（推荐用 Swift / SwiftPM，放在仓库的 macos/ 目录下，不要装 Electron）。
 
 核心体验必须和仓库里的 Windows 版（HoverDict.cs）对齐：
 1. 触发方式：

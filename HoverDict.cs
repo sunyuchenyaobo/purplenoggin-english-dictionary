@@ -60,6 +60,27 @@ namespace HoverDictApp
         [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
         public static extern int mciSendStringW(string command, StringBuilder buffer, int bufferSize, IntPtr hwndCallback);
 
+        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int VK_TAB = 0x09;
+        public const int VK_1 = 0x31;
+        public const int VK_2 = 0x32;
+        public const int VK_3 = 0x33;
+
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12; // Alt
         public const int VK_LBUTTON = 0x01;
@@ -156,6 +177,22 @@ namespace HoverDictApp
         public string RootWord;
         public string RootPhonetic;
         public string RootTranslation;
+        public bool IsCorrection;
+        public List<string> CopyCandidates;
+        public string StatusToast;
+    }
+
+    internal sealed class CoreVocabItem
+    {
+        public string Key;
+        public string Word;
+        public string Phonetic;
+        public string Translation;
+        public string FirstLine;
+        public string Tags;
+        public string Skeleton;
+        public double TagBonus;
+        public string[] ZhGlosses;
     }
 
     internal sealed class OfflineDictionary : IDisposable
@@ -164,6 +201,7 @@ namespace HoverDictApp
         private IntPtr _stmtWord = IntPtr.Zero;
         private IntPtr _stmtLemma = IntPtr.Zero;
         private readonly object _sync = new object();
+        private List<CoreVocabItem> _coreVocab = null;
 
         public OfflineDictionary(string dbPath)
         {
@@ -229,6 +267,288 @@ namespace HoverDictApp
             if (NativeMethods.sqlite3_step(_stmtLemma) == 100)
                 return ReadColumnUtf8(_stmtLemma, 0);
             return "";
+        }
+
+        public static string BuildPhoneticSkeleton(string word)
+        {
+            if (string.IsNullOrEmpty(word)) return "";
+            string s = word.ToLowerInvariant();
+            s = s.Replace("ph", "f").Replace("gh", "f")
+                 .Replace("tion", "shn").Replace("sion", "shn").Replace("cian", "shn")
+                 .Replace("ci", "sh").Replace("ce", "s").Replace("cy", "si")
+                 .Replace("v", "f").Replace("z", "s").Replace("ck", "k")
+                 .Replace("qu", "kw").Replace("x", "ks");
+            StringBuilder dedup = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (dedup.Length == 0 || dedup[dedup.Length - 1] != s[i])
+                    dedup.Append(s[i]);
+            }
+            if (dedup.Length <= 1) return dedup.ToString();
+            StringBuilder cons = new StringBuilder(dedup.Length);
+            cons.Append(dedup[0]);
+            for (int i = 1; i < dedup.Length; i++)
+            {
+                char ch = dedup[i];
+                if (ch != 'a' && ch != 'e' && ch != 'i' && ch != 'o' && ch != 'u' && ch != 'y')
+                    cons.Append(ch);
+            }
+            return cons.ToString();
+        }
+
+        public static int DamerauLevenshtein(string a, string b)
+        {
+            int la = a.Length, lb = b.Length;
+            if (Math.Abs(la - lb) > 3) return 99;
+            int[,] d = new int[la + 1, lb + 1];
+            for (int i = 0; i <= la; i++) d[i, 0] = i;
+            for (int j = 0; j <= lb; j++) d[0, j] = j;
+            for (int i = 1; i <= la; i++)
+            {
+                for (int j = 1; j <= lb; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    int val = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + cost);
+                    if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                        val = Math.Min(val, d[i - 2, j - 2] + 1);
+                    d[i, j] = val;
+                }
+            }
+            return d[la, lb];
+        }
+
+        private static int LcsLength(string a, string b)
+        {
+            int lb = b.Length;
+            int[] dp = new int[lb + 1];
+            for (int i = 0; i < a.Length; i++)
+            {
+                char ca = a[i];
+                int prev = 0;
+                for (int j = 1; j <= lb; j++)
+                {
+                    int cur = dp[j];
+                    dp[j] = (ca == b[j - 1]) ? (prev + 1) : Math.Max(dp[j], dp[j - 1]);
+                    prev = cur;
+                }
+            }
+            return dp[lb];
+        }
+
+        private static string[] ParseChineseGlosses(string translation)
+        {
+            if (string.IsNullOrEmpty(translation)) return new string[0];
+            string cleaned = Regex.Replace(translation, @"\[[^\]]*\]|\([^)]*\)|（[^）]*）", " ");
+            cleaned = Regex.Replace(cleaned, @"\b[a-zA-Z]{1,5}\.\s*", " ");
+            string[] parts = cleaned.Split(new[] { ',', '，', ';', '；', '\n', '\r', '、', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> list = new List<string>();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string t = parts[i].Trim();
+                if (t.Length >= 1 && t.Length <= 8 && ContainsCjk(t) && !list.Contains(t))
+                    list.Add(t);
+            }
+            return list.ToArray();
+        }
+
+        private void EnsureCoreVocabLoadedLocked()
+        {
+            if (_coreVocab != null) return;
+            List<CoreVocabItem> list = new List<CoreVocabItem>(16000);
+            IntPtr stmt = IntPtr.Zero;
+            try
+            {
+                byte[] sql = NullTerminatedUtf8("SELECT k, word, phonetic, translation, tags FROM words WHERE tags IS NOT NULL AND tags != '';");
+                if (NativeMethods.sqlite3_prepare_v2(_db, sql, -1, out stmt, IntPtr.Zero) == 0 && stmt != IntPtr.Zero)
+                {
+                    while (NativeMethods.sqlite3_step(stmt) == 100)
+                    {
+                        string k = ReadColumnUtf8(stmt, 0);
+                        if (k.Length < 3 || k.Length > 28) continue;
+                        bool pureAlpha = true;
+                        for (int i = 0; i < k.Length; i++)
+                        {
+                            char c = k[i];
+                            if (c < 'a' || c > 'z') { pureAlpha = false; break; }
+                        }
+                        if (!pureAlpha) continue;
+
+                        string w = ReadColumnUtf8(stmt, 1);
+                        if (string.IsNullOrEmpty(w) || char.IsUpper(w[0])) continue;
+
+                        string ph = ReadColumnUtf8(stmt, 2);
+                        string tr = ReadColumnUtf8(stmt, 3);
+                        string tg = ReadColumnUtf8(stmt, 4);
+
+                        double bonus = 0.0;
+                        if (tg.IndexOf("牛津核心", StringComparison.Ordinal) >= 0) bonus += 1.8;
+                        if (tg.IndexOf("柯林斯5", StringComparison.Ordinal) >= 0 || tg.IndexOf("柯林斯4", StringComparison.Ordinal) >= 0) bonus += 1.1;
+                        else if (tg.IndexOf("柯林斯", StringComparison.Ordinal) >= 0) bonus += 0.7;
+                        if (tg.IndexOf("中考", StringComparison.Ordinal) >= 0 || tg.IndexOf("高考", StringComparison.Ordinal) >= 0 || tg.IndexOf("四级", StringComparison.Ordinal) >= 0) bonus += 0.7;
+                        else if (tg.IndexOf("六级", StringComparison.Ordinal) >= 0 || tg.IndexOf("考研", StringComparison.Ordinal) >= 0) bonus += 0.4;
+
+                        string firstLine = "";
+                        if (!string.IsNullOrEmpty(tr))
+                            firstLine = tr.Split('\n')[0].Trim();
+
+                        list.Add(new CoreVocabItem
+                        {
+                            Key = k,
+                            Word = w,
+                            Phonetic = ph,
+                            Translation = tr,
+                            FirstLine = firstLine,
+                            Tags = tg,
+                            Skeleton = BuildPhoneticSkeleton(k),
+                            TagBonus = bonus,
+                            ZhGlosses = ParseChineseGlosses(tr)
+                        });
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (stmt != IntPtr.Zero) NativeMethods.sqlite3_finalize(stmt);
+            }
+            _coreVocab = list;
+        }
+
+        public double GetCoreWordPriority(string englishPhrase)
+        {
+            if (string.IsNullOrWhiteSpace(englishPhrase)) return -10.0;
+            string clean = englishPhrase.Trim();
+            DictEntry direct = Lookup(clean);
+            if (direct == null)
+            {
+                MatchCollection words = Regex.Matches(clean, @"[A-Za-z]{2,}");
+                if (words.Count == 0) return -10.0;
+                for (int i = 0; i < words.Count; i++)
+                {
+                    if (Lookup(words[i].Value) == null)
+                        return -5.0;
+                }
+                return 0.5;
+            }
+            double score = 2.0;
+            string tg = direct.Tags ?? "";
+            if (tg.IndexOf("牛津核心", StringComparison.Ordinal) >= 0) score += 3.0;
+            if (tg.IndexOf("柯林斯", StringComparison.Ordinal) >= 0) score += 1.5;
+            if (tg.IndexOf("高考", StringComparison.Ordinal) >= 0 || tg.IndexOf("四级", StringComparison.Ordinal) >= 0) score += 1.5;
+            else if (tg.IndexOf("六级", StringComparison.Ordinal) >= 0 || tg.IndexOf("考研", StringComparison.Ordinal) >= 0 || tg.IndexOf("托福", StringComparison.Ordinal) >= 0) score += 1.0;
+            return score;
+        }
+
+        public List<CoreVocabItem> ReverseLookupCoreChinese(string zh, int maxResults)
+        {
+            List<CoreVocabItem> results = new List<CoreVocabItem>();
+            if (string.IsNullOrWhiteSpace(zh) || !ContainsCjk(zh)) return results;
+            string target = zh.Trim();
+            if (target.Length < 1 || target.Length > 6) return results;
+
+            List<KeyValuePair<double, CoreVocabItem>> scored = new List<KeyValuePair<double, CoreVocabItem>>();
+            lock (_sync)
+            {
+                EnsureCoreVocabLoadedLocked();
+                for (int i = 0; i < _coreVocab.Count; i++)
+                {
+                    CoreVocabItem item = _coreVocab[i];
+                    string[] glosses = item.ZhGlosses;
+                    for (int g = 0; g < glosses.Length; g++)
+                    {
+                        if (string.Equals(glosses[g], target, StringComparison.Ordinal))
+                        {
+                            double sc = 10.0 - Math.Min(g, 5) * 0.8 + item.TagBonus;
+                            scored.Add(new KeyValuePair<double, CoreVocabItem>(sc, item));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            scored.Sort((a, b) => b.Key.CompareTo(a.Key));
+            for (int i = 0; i < scored.Count && results.Count < maxResults; i++)
+                results.Add(scored[i].Value);
+            return results;
+        }
+
+        public DictEntry SuggestSpelling(string rawToken, int maxResults)
+        {
+            if (string.IsNullOrWhiteSpace(rawToken)) return null;
+            string clean = CleanToken(rawToken);
+            if (clean.Length < 4 || clean.Length > 28) return null;
+            if (!Regex.IsMatch(clean, @"^[A-Za-z]{4,28}$")) return null;
+
+            string ql = clean.ToLowerInvariant();
+            string qs = BuildPhoneticSkeleton(ql);
+            List<KeyValuePair<double, CoreVocabItem>> hits = new List<KeyValuePair<double, CoreVocabItem>>();
+
+            lock (_sync)
+            {
+                EnsureCoreVocabLoadedLocked();
+                for (int i = 0; i < _coreVocab.Count; i++)
+                {
+                    CoreVocabItem item = _coreVocab[i];
+                    string k = item.Key;
+                    if (Math.Abs(k.Length - ql.Length) > 3) continue;
+
+                    int ed = DamerauLevenshtein(ql, k);
+                    if (ed == 0 || ed > 3) continue;
+
+                    int sed = DamerauLevenshtein(qs, item.Skeleton);
+
+                    int pref = 0;
+                    int minLen = Math.Min(ql.Length, k.Length);
+                    while (pref < minLen && ql[pref] == k[pref]) pref++;
+
+                    int suf = 0;
+                    while (suf < minLen && ql[ql.Length - 1 - suf] == k[k.Length - 1 - suf]) suf++;
+
+                    int lcs = LcsLength(ql, k);
+                    double lcsRatio = (double)lcs / Math.Max(ql.Length, k.Length);
+
+                    bool ok = false;
+                    if (ql.Length >= 4 && ed == 1) ok = true;
+                    else if (ql.Length >= 5 && ed == 2 && (sed <= 1 || pref >= 2 || suf >= 3 || lcsRatio >= 0.72)) ok = true;
+                    else if (ql.Length >= 7 && ed == 3 && (sed <= 1 || (pref >= 4 && lcsRatio >= 0.70) || suf >= 5)) ok = true;
+                    if (!ok) continue;
+
+                    double score = ed * 2.8 + sed * 1.8
+                                 - Math.Min(pref, 5) * 0.55
+                                 - Math.Min(suf, 4) * 0.35
+                                 - lcsRatio * 2.5
+                                 - item.TagBonus * 0.45;
+                    hits.Add(new KeyValuePair<double, CoreVocabItem>(score, item));
+                }
+            }
+
+            if (hits.Count == 0) return null;
+            hits.Sort((a, b) => a.Key.CompareTo(b.Key));
+
+            List<string> cands = new List<string>();
+            List<string> lines = new List<string>();
+            int count = Math.Min(maxResults, hits.Count);
+            for (int i = 0; i < count; i++)
+            {
+                CoreVocabItem it = hits[i].Value;
+                cands.Add(it.Word);
+                string phPart = !string.IsNullOrEmpty(it.Phonetic) ? " /" + it.Phonetic + "/ " : " ";
+                string defPart = it.FirstLine;
+                if (defPart.Length > 34) defPart = defPart.Substring(0, 34) + "...";
+                lines.Add((i + 1) + ". " + it.Word + phPart + defPart);
+            }
+
+            CoreVocabItem top = hits[0].Value;
+            return new DictEntry
+            {
+                Word = top.Word,
+                SpeakText = top.Word,
+                Phonetic = "[拼写修正 ← " + clean + "]",
+                Translation = string.Join("\n", lines),
+                Tags = "按 1" + (count >= 2 ? "/2" : "") + (count >= 3 ? "/3" : "") + " 或 Tab 直接复制正确单词",
+                IsCorrection = true,
+                CopyCandidates = cands
+            };
         }
 
         public DictEntry Lookup(string rawToken)
@@ -354,6 +674,15 @@ namespace HoverDictApp
             string trimmed = rawText.Trim();
             double charPos = Math.Max(0, Math.Min(trimmed.Length - 0.01, ratio * trimmed.Length));
 
+            // If mixed CJK + English (e.g. "和low" without space), check if cursor is actually on a Chinese char!
+            if (ContainsCjk(trimmed))
+            {
+                int idx = Math.Max(0, Math.Min(trimmed.Length - 1, (int)Math.Floor(charPos)));
+                char chAt = trimmed[idx];
+                if (chAt >= '\u4e00' && chAt <= '\u9fff')
+                    return ExtractChineseCandidatesAtRatio(trimmed, ratio);
+            }
+
             // 1. If the entire cleaned token is a valid word or hyphenated word (e.g. "up-to-date", "uninstall"), try it first
             //    ONLY when it doesn't contain path/file separators (_, ., /, \)
             if (trimmed.IndexOfAny(new[] { '_', '.', '/', '\\', ':' }) < 0)
@@ -468,15 +797,25 @@ namespace HoverDictApp
             return candidates;
         }
 
+        private static readonly HashSet<char> LeadingParticles = new HashSet<char>
+        {
+            '和', '与', '跟', '或', '及', '的', '了', '是', '在', '把', '被', '让', '给', '对', '但', '而', '就', '都', '也', '很', '太', '更'
+        };
+
         public static void BuildChineseWindowCandidates(string span, int localIdx, List<string> candidates)
         {
             if (string.IsNullOrEmpty(span)) return;
             if (localIdx < 0) localIdx = 0;
             if (localIdx >= span.Length) localIdx = span.Length - 1;
 
-            if (span.Length <= 6)
+            if (span.Length >= 2 && span.Length <= 4 && (!LeadingParticles.Contains(span[0]) || localIdx == 0))
             {
                 AddUniqueAny(candidates, span);
+            }
+
+            if (span.Length >= 3 && span.Length <= 5 && localIdx >= 1 && LeadingParticles.Contains(span[0]))
+            {
+                AddUniqueAny(candidates, span.Substring(1));
             }
 
             // 2-char word starting at cursor, then ending at cursor
@@ -498,16 +837,18 @@ namespace HoverDictApp
                 AddUniqueAny(candidates, span.Substring(s4, 4));
             }
 
-            // Longer phrase window (up to 6 chars) if the continuous run is long
+            if (span.Length <= 6)
+            {
+                AddUniqueAny(candidates, span);
+            }
+
             if (span.Length > 6)
             {
                 int s6 = Math.Max(0, Math.Min(localIdx - 2, span.Length - 6));
                 AddUniqueAny(candidates, span.Substring(s6, 6));
             }
 
-            // Single char fallback only if the whole span is 1 char
-            if (span.Length == 1)
-                AddUniqueAny(candidates, span);
+            AddUniqueAny(candidates, span.Substring(localIdx, 1));
         }
 
         private static void AddUniqueAny(List<string> list, string val)
@@ -718,12 +1059,99 @@ namespace HoverDictApp
             return null;
         }
 
-        private static List<string> PickBestWordFromOcrResult(OcrResult res, double targetX, double targetY, StringBuilder diagLog, string tag, out bool hasCjk)
+        private struct MergedOcrToken
+        {
+            public string Text;
+            public double X;
+            public double Y;
+            public double Width;
+            public double Height;
+        }
+
+        private static bool IsMergeableLatinPiece(string t)
+        {
+            if (string.IsNullOrEmpty(t)) return false;
+            return Regex.IsMatch(t, @"^[A-Za-z][A-Za-z0-9'\-_.]*$");
+        }
+
+        private static List<MergedOcrToken> BuildMergedLineTokens(OcrLine line)
+        {
+            List<MergedOcrToken> list = new List<MergedOcrToken>();
+            if (line == null || line.Words == null) return list;
+
+            for (int i = 0; i < line.Words.Count; i++)
+            {
+                OcrWord w = line.Words[i];
+                var r = w.BoundingRect;
+                MergedOcrToken cur = new MergedOcrToken
+                {
+                    Text = w.Text ?? "",
+                    X = r.X,
+                    Y = r.Y,
+                    Width = r.Width,
+                    Height = r.Height
+                };
+
+                // zh-CN OCR frequently splits one contiguous English word into adjacent pieces (e.g. "gy" + "m" with 3px gap)
+                // or reads leading lowercase 'l' before lowercase letters as '|' (e.g. "|" + "ow" with 4px gap).
+                if (list.Count > 0)
+                {
+                    MergedOcrToken prev = list[list.Count - 1];
+                    double gap = cur.X - (prev.X + prev.Width);
+                    double prevCy = prev.Y + prev.Height * 0.5;
+                    double curCy = cur.Y + cur.Height * 0.5;
+                    double maxH = Math.Max(prev.Height, cur.Height);
+
+                    bool sameRow = Math.Abs(curCy - prevCy) <= maxH * 0.65;
+                    if (sameRow && gap >= -3.0)
+                    {
+                        if (IsMergeableLatinPiece(prev.Text) && IsMergeableLatinPiece(cur.Text))
+                        {
+                            double avgCharW = (prev.Width + cur.Width) / Math.Max(2.0, prev.Text.Length + cur.Text.Length);
+                            avgCharW = Math.Max(12.0, Math.Min(36.0, avgCharW));
+                            double maxKerningGap = Math.Min(7.5, avgCharW * 0.36);
+                            if (gap <= maxKerningGap)
+                            {
+                                double right = Math.Max(prev.X + prev.Width, cur.X + cur.Width);
+                                double top = Math.Min(prev.Y, cur.Y);
+                                double bottom = Math.Max(prev.Y + prev.Height, cur.Y + cur.Height);
+                                prev.Text = prev.Text + cur.Text;
+                                prev.Y = top;
+                                prev.Width = right - prev.X;
+                                prev.Height = bottom - top;
+                                list[list.Count - 1] = prev;
+                                continue;
+                            }
+                        }
+                        else if (prev.Text == "|" && prev.Width <= 10.0 && gap <= 5.5 && Regex.IsMatch(cur.Text, @"^[a-z]{2,}$"))
+                        {
+                            // Leading 'l' misread as '|' right before lowercase letters (e.g. "|ow" -> "low")
+                            double right = Math.Max(prev.X + prev.Width, cur.X + cur.Width);
+                            double top = Math.Min(prev.Y, cur.Y);
+                            double bottom = Math.Max(prev.Y + prev.Height, cur.Y + cur.Height);
+                            prev.Text = "l" + cur.Text;
+                            prev.Y = top;
+                            prev.Width = right - prev.X;
+                            prev.Height = bottom - top;
+                            list[list.Count - 1] = prev;
+                            continue;
+                        }
+                    }
+                }
+
+                list.Add(cur);
+            }
+            return list;
+        }
+
+        private static List<string> PickBestWordFromOcrResult(OcrResult res, double targetX, double targetY, StringBuilder diagLog, string tag, out bool hasCjk, out double outBestDistSq)
         {
             hasCjk = false;
+            outBestDistSq = double.MaxValue;
             if (res == null || res.Lines == null) return null;
 
-            OcrWord bestOcrWord = null;
+            bool foundBest = false;
+            MergedOcrToken bestToken = default(MergedOcrToken);
             double bestDistSq = double.MaxValue;
             const double maxTol = 18.0;
 
@@ -732,11 +1160,12 @@ namespace HoverDictApp
                 if (!hasCjk && !string.IsNullOrEmpty(line.Text) && Regex.IsMatch(line.Text, @"[\u4e00-\u9fff]"))
                     hasCjk = true;
 
-                foreach (OcrWord w in line.Words)
+                List<MergedOcrToken> tokens = BuildMergedLineTokens(line);
+                for (int i = 0; i < tokens.Count; i++)
                 {
-                    var r = w.BoundingRect;
+                    MergedOcrToken w = tokens[i];
                     if (diagLog != null)
-                        diagLog.AppendLine(string.Format("OCR[{0}] '{1}' rect=({2:F0},{3:F0},{4:F0}x{5:F0}) target=({6:F0},{7:F0})", tag, w.Text, r.X, r.Y, r.Width, r.Height, targetX, targetY));
+                        diagLog.AppendLine(string.Format("OCR[{0}] '{1}' rect=({2:F0},{3:F0},{4:F0}x{5:F0}) target=({6:F0},{7:F0})", tag, w.Text, w.X, w.Y, w.Width, w.Height, targetX, targetY));
 
                     if (!hasCjk && Regex.IsMatch(w.Text, @"[\u4e00-\u9fff]"))
                         hasCjk = true;
@@ -745,36 +1174,38 @@ namespace HoverDictApp
                         continue;
 
                     double dx = 0;
-                    if (targetX < r.X) dx = r.X - targetX;
-                    else if (targetX > r.X + r.Width) dx = targetX - (r.X + r.Width);
+                    if (targetX < w.X) dx = w.X - targetX;
+                    else if (targetX > w.X + w.Width) dx = targetX - (w.X + w.Width);
 
                     double dy = 0;
-                    if (targetY < r.Y) dy = r.Y - targetY;
-                    else if (targetY > r.Y + r.Height) dy = targetY - (r.Y + r.Height);
+                    if (targetY < w.Y) dy = w.Y - targetY;
+                    else if (targetY > w.Y + w.Height) dy = targetY - (w.Y + w.Height);
 
                     if (dx <= maxTol && dy <= maxTol)
                     {
                         double d2 = dx * dx + dy * dy;
                         if (d2 < bestDistSq)
                         {
-                            bestOcrWord = w;
+                            bestToken = w;
                             bestDistSq = d2;
+                            foundBest = true;
                         }
                     }
                 }
             }
 
-            if (bestOcrWord != null)
+            if (foundBest)
             {
-                var br = bestOcrWord.BoundingRect;
-                double ratio = br.Width > 0 ? Math.Max(0.0, Math.Min(1.0, (targetX - br.X) / br.Width)) : 0.5;
-                return OfflineDictionary.ExtractCandidatesAtRatio(bestOcrWord.Text, ratio);
+                outBestDistSq = bestDistSq;
+                double ratio = bestToken.Width > 0 ? Math.Max(0.0, Math.Min(1.0, (targetX - bestToken.X) / bestToken.Width)) : 0.5;
+                return OfflineDictionary.ExtractCandidatesAtRatio(bestToken.Text, ratio);
             }
             return null;
         }
 
-        private static List<string> PickBestChineseFromOcrResult(OcrResult res, double targetX, double targetY)
+        private static List<string> PickBestChineseFromOcrResult(OcrResult res, double targetX, double targetY, out double outBestDistSq)
         {
+            outBestDistSq = double.MaxValue;
             if (res == null || res.Lines == null) return null;
 
             OcrLine bestLine = null;
@@ -813,6 +1244,7 @@ namespace HoverDictApp
             }
 
             if (bestLine == null || bestWordIdx < 0) return null;
+            outBestDistSq = bestDistSq;
 
             // Merge contiguous CJK OcrWords on the same line around bestWordIdx
             int left = bestWordIdx;
@@ -918,32 +1350,40 @@ namespace HoverDictApp
                                     List<string> zhNativeCands = null;
                                     bool dummyCjk;
                                     bool hasCjk = false;
+                                    double zhEnDistSq = double.MaxValue;
+                                    double enEnDistSq = double.MaxValue;
+                                    double zhNativeDistSq = double.MaxValue;
 
                                     if (_ocrZh != null)
                                     {
                                         OcrResult zhRes = WaitWinRt(_ocrZh.RecognizeAsync(sbm));
-                                        zhCands = PickBestWordFromOcrResult(zhRes, targetX, targetY, diagLog, "zh-CN", out hasCjk);
+                                        zhCands = PickBestWordFromOcrResult(zhRes, targetX, targetY, diagLog, "zh-CN", out hasCjk, out zhEnDistSq);
                                         if (hasCjk)
-                                            zhNativeCands = PickBestChineseFromOcrResult(zhRes, targetX, targetY);
+                                            zhNativeCands = PickBestChineseFromOcrResult(zhRes, targetX, targetY, out zhNativeDistSq);
                                     }
                                     if (_ocrEn != null)
                                     {
                                         OcrResult enRes = WaitWinRt(_ocrEn.RecognizeAsync(sbm));
-                                        enCands = PickBestWordFromOcrResult(enRes, targetX, targetY, diagLog, "en-US", out dummyCjk);
+                                        enCands = PickBestWordFromOcrResult(enRes, targetX, targetY, diagLog, "en-US", out dummyCjk, out enEnDistSq);
                                     }
 
-                                    // If Chinese characters exist on this line (e.g. "大厂人都要mean mean|的"),
-                                    // zh-CN OCR segments CJK from English cleanly without gluing CJK strokes as "fi"!
-                                    // On pure English lines, en-US OCR goes first for sharper small-font accuracy.
+                                    double bestEnglishDistSq = Math.Min(zhEnDistSq, enEnDistSq);
+                                    bool chineseIsCloser = zhNativeCands != null && zhNativeCands.Count > 0 && (zhNativeDistSq + 1.0 < bestEnglishDistSq);
+
                                     List<string> merged = new List<string>();
+                                    if (chineseIsCloser)
+                                    {
+                                        foreach (string c in zhNativeCands) if (!merged.Contains(c)) merged.Add(c);
+                                    }
+
                                     List<string> primary = hasCjk ? zhCands : enCands;
                                     List<string> secondary = hasCjk ? enCands : zhCands;
                                     if (primary != null)
                                         foreach (string c in primary) if (!merged.Contains(c)) merged.Add(c);
                                     if (secondary != null)
                                         foreach (string c in secondary) if (!merged.Contains(c)) merged.Add(c);
-                                    // If no English word was directly under the cursor, fall back to Chinese word/phrase under cursor!
-                                    if (merged.Count == 0 && zhNativeCands != null)
+
+                                    if (!chineseIsCloser && merged.Count == 0 && zhNativeCands != null)
                                         foreach (string c in zhNativeCands) if (!merged.Contains(c)) merged.Add(c);
                                     return merged;
                                 }
@@ -980,6 +1420,20 @@ namespace HoverDictApp
         private readonly Font _rootFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
 
         public bool IsCardVisible { get { return _cardVisible; } }
+        public DictEntry CurrentEntry { get { return _entry; } }
+
+        public void RefreshCurrentCard()
+        {
+            if (!_cardVisible || _entry == null) return;
+            Size measured = MeasureEntry(_entry);
+            if (measured != this.Size)
+            {
+                this.Size = measured;
+                IntPtr rgn = NativeMethods.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, 14, 14);
+                NativeMethods.SetWindowRgn(this.Handle, rgn, true);
+            }
+            Invalidate();
+        }
 
         public PopupCardForm()
         {
@@ -1078,8 +1532,8 @@ namespace HoverDictApp
 
         private Size MeasureEntry(DictEntry e)
         {
-            int maxW = 340;
-            int minW = 210;
+            int maxW = 360;
+            int minW = 215;
             int padX = 14;
             int padY = 11;
 
@@ -1106,6 +1560,12 @@ namespace HoverDictApp
                     contentW = Math.Max(contentW, Math.Min(maxW, (int)Math.Ceiling(fSz.Width) + padX * 2 + 6));
                 }
 
+                if (!string.IsNullOrEmpty(e.StatusToast))
+                {
+                    SizeF tSz = g.MeasureString(e.StatusToast, _rootFont, maxW - padX * 2);
+                    contentW = Math.Max(contentW, Math.Min(maxW, (int)Math.Ceiling(tSz.Width) + padX * 2 + 6));
+                }
+
                 int innerW = contentW - padX * 2;
                 float y = padY + wSz.Height + 6;
                 foreach (string line in lines)
@@ -1117,6 +1577,11 @@ namespace HoverDictApp
                 {
                     SizeF fSz = g.MeasureString(footer, _rootFont, innerW);
                     y += 4 + fSz.Height;
+                }
+                if (!string.IsNullOrEmpty(e.StatusToast))
+                {
+                    SizeF tSz = g.MeasureString(e.StatusToast, _rootFont, innerW);
+                    y += 4 + tSz.Height;
                 }
                 y += padY;
 
@@ -1147,16 +1612,20 @@ namespace HoverDictApp
             int padY = 11;
             int innerW = Width - padX * 2;
 
-            using (Pen borderPen = new Pen(Color.FromArgb(72, 130, 190, 255), 1.2f))
+            Color borderCol = _entry.IsCorrection ? Color.FromArgb(140, 251, 191, 36) : Color.FromArgb(72, 130, 190, 255);
+            Color phonCol = _entry.IsCorrection ? Color.FromArgb(251, 191, 36) : Color.FromArgb(125, 211, 252);
+
+            using (Pen borderPen = new Pen(borderCol, 1.2f))
             using (GraphicsPath path = RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 13))
             {
                 g.DrawPath(borderPen, path);
             }
 
             using (Brush wordBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
-            using (Brush phonBrush = new SolidBrush(Color.FromArgb(125, 211, 252)))
+            using (Brush phonBrush = new SolidBrush(phonCol))
             using (Brush meanBrush = new SolidBrush(Color.FromArgb(218, 224, 234)))
             using (Brush footBrush = new SolidBrush(Color.FromArgb(140, 155, 175)))
+            using (Brush toastBrush = new SolidBrush(Color.FromArgb(74, 222, 128)))
             using (Pen sepPen = new Pen(Color.FromArgb(45, 255, 255, 255), 1f))
             {
                 g.DrawString(_entry.Word, _wordFont, wordBrush, padX, padY);
@@ -1186,6 +1655,14 @@ namespace HoverDictApp
                 {
                     y += 3;
                     g.DrawString(footer, _rootFont, footBrush, new RectangleF(padX, y, innerW, 40));
+                    SizeF fSz = g.MeasureString(footer, _rootFont, innerW);
+                    y += fSz.Height;
+                }
+
+                if (!string.IsNullOrEmpty(_entry.StatusToast))
+                {
+                    y += 3;
+                    g.DrawString(_entry.StatusToast, _rootFont, toastBrush, new RectangleF(padX, y, innerW, 36));
                 }
             }
         }
@@ -1364,6 +1841,7 @@ namespace HoverDictApp
         private int _contactCount = 0;
         private DateTime _lastPacketUtc = DateTime.MinValue;
         private DateTime _twoFingerStartUtc = DateTime.MinValue;
+        private DateTime _lastScrollMoveUtc = DateTime.MinValue;
         private bool _hasAnchor = false;
         private uint _anchorX = 0;
         private uint _anchorY = 0;
@@ -1388,7 +1866,7 @@ namespace HoverDictApp
             get
             {
                 if (_contactCount != 2) return false;
-                if ((DateTime.UtcNow - _lastPacketUtc).TotalMilliseconds > 180) return false;
+                if ((DateTime.UtcNow - _lastPacketUtc).TotalMilliseconds > 1200) return false;
                 return true;
             }
         }
@@ -1398,8 +1876,12 @@ namespace HoverDictApp
             get
             {
                 if (!IsTwoFingersDown) return false;
-                if (_movedDuringTwoFinger) return false;
-                return (DateTime.UtcNow - _twoFingerStartUtc).TotalMilliseconds >= 140;
+                if (_movedDuringTwoFinger)
+                {
+                    if ((DateTime.UtcNow - _lastScrollMoveUtc).TotalMilliseconds < 240)
+                        return false;
+                }
+                return (DateTime.UtcNow - _twoFingerStartUtc).TotalMilliseconds >= 130;
             }
         }
 
@@ -1495,8 +1977,13 @@ namespace HoverDictApp
                     {
                         long dx = Math.Abs((long)xVal - (long)_anchorX);
                         long dy = Math.Abs((long)yVal - (long)_anchorY);
-                        if (dx > 90 || dy > 90)
+                        if (dx > 135 || dy > 135)
+                        {
                             _movedDuringTwoFinger = true;
+                            _lastScrollMoveUtc = now;
+                            _anchorX = xVal;
+                            _anchorY = yVal;
+                        }
                     }
                 }
             }
@@ -1591,6 +2078,9 @@ namespace HoverDictApp
         private ToolStripMenuItem _miAutoMode;
         private ToolStripMenuItem _miCtrlMode;
 
+        private IntPtr _kbHook = IntPtr.Zero;
+        private NativeMethods.LowLevelKeyboardProc _kbProc;
+
         public TrayHostWindow(string baseDir)
         {
             ShowInTaskbar = false;
@@ -1638,6 +2128,71 @@ namespace HoverDictApp
             _timer = new System.Windows.Forms.Timer { Interval = 60 };
             _timer.Tick += OnTimerTick;
             _timer.Start();
+
+            InstallPopupCopyKeyHook();
+        }
+
+        private void InstallPopupCopyKeyHook()
+        {
+            try
+            {
+                _kbProc = PopupCopyKeyboardCallback;
+                using (var curProcess = System.Diagnostics.Process.GetCurrentProcess())
+                using (var curModule = curProcess.MainModule)
+                {
+                    IntPtr hMod = NativeMethods.GetModuleHandle(curModule != null ? curModule.ModuleName : null);
+                    _kbHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _kbProc, hMod, 0);
+                }
+            }
+            catch { }
+        }
+
+        private IntPtr PopupCopyKeyboardCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam == (IntPtr)NativeMethods.WM_KEYDOWN && _popup != null && _popup.IsCardVisible)
+            {
+                int vk = Marshal.ReadInt32(lParam);
+                bool anyMod = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0 ||
+                              (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0 ||
+                              (NativeMethods.GetAsyncKeyState(0x10 /* VK_SHIFT */) & 0x8000) != 0;
+                if (!anyMod && (vk == NativeMethods.VK_TAB || vk == NativeMethods.VK_1 || vk == NativeMethods.VK_2 || vk == NativeMethods.VK_3))
+                {
+                    DictEntry entry = _popup.CurrentEntry;
+                    if (entry != null)
+                    {
+                        int idx = (vk == NativeMethods.VK_2) ? 1 : (vk == NativeMethods.VK_3) ? 2 : 0;
+                        string chosen = null;
+                        if (entry.CopyCandidates != null && entry.CopyCandidates.Count > 0)
+                        {
+                            if (idx < entry.CopyCandidates.Count)
+                                chosen = entry.CopyCandidates[idx];
+                        }
+                        else if (idx == 0 && !string.IsNullOrEmpty(entry.Word))
+                        {
+                            chosen = entry.Word;
+                        }
+
+                        if (!string.IsNullOrEmpty(chosen))
+                        {
+                            string wordToCopy = chosen;
+                            this.BeginInvoke((Action)(() =>
+                            {
+                                try
+                                {
+                                    Clipboard.SetText(wordToCopy);
+                                    entry.StatusToast = "✓ 已复制: " + wordToCopy + "（Ctrl+V 粘贴）";
+                                    _popup.RefreshCurrentCard();
+                                    if (_autoSpeak)
+                                        _pronouncer.Speak(wordToCopy);
+                                }
+                                catch { }
+                            }));
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+            }
+            return NativeMethods.CallNextHookEx(_kbHook, nCode, wParam, lParam);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1787,35 +2342,64 @@ namespace HoverDictApp
                 try
                 {
                     List<string> candidates = _extractor.ExtractCandidatesAt(qx, qy);
-                    // 1. Direct offline English dictionary lookup in exact cursor-position priority order
-                    foreach (string cand in candidates)
-                    {
-                        if (OfflineDictionary.ContainsCjk(cand)) continue;
-                        entry = _dict.Lookup(cand);
-                        if (entry != null) break;
-                    }
-                    // 2. Chinese -> English lookup (when cursor is on Chinese text)
-                    if (entry == null)
+                    bool cursorPrimarilyOnCjk = candidates.Count > 0 && OfflineDictionary.ContainsCjk(candidates[0]);
+
+                    if (cursorPrimarilyOnCjk)
                     {
                         List<string> zhCands = new List<string>();
                         foreach (string cand in candidates)
-                        {
-                            if (OfflineDictionary.ContainsCjk(cand))
-                                zhCands.Add(cand);
-                        }
+                            if (OfflineDictionary.ContainsCjk(cand)) zhCands.Add(cand);
                         if (zhCands.Count > 0)
                             entry = LookupChineseToEnglish(zhCands);
                     }
-                    // 3. Smart decomposition / online dictionary & proper-noun pronunciation fallback (English)
+
+                    // 1. Direct offline English dictionary lookup in exact cursor-position priority order
                     if (entry == null)
                     {
-                        // Prefer the specific hovered sub-word (e.g. "Amnezia" in "AmneziaWG") when available!
+                        DictEntry weakTwoLetter = null;
+                        foreach (string cand in candidates)
+                        {
+                            if (OfflineDictionary.ContainsCjk(cand)) continue;
+                            DictEntry found = _dict.Lookup(cand);
+                            if (found != null)
+                            {
+                                found.CopyCandidates = new List<string> { found.Word };
+                                // Don't let an untagged 2-letter abbreviation (e.g. "gy") shadow a real >=3-letter word (e.g. "gym")
+                                if (cand.Length == 2 && string.IsNullOrEmpty(found.Tags))
+                                {
+                                    if (weakTwoLetter == null) weakTwoLetter = found;
+                                    continue;
+                                }
+                                if (string.IsNullOrEmpty(found.Tags))
+                                    found.Tags = "按 Tab 复制单词";
+                                entry = found;
+                                break;
+                            }
+                        }
+                        if (entry == null && weakTwoLetter != null)
+                        {
+                            weakTwoLetter.Tags = "按 Tab 复制单词";
+                            entry = weakTwoLetter;
+                        }
+                    }
+                    // 2. Smart decomposition / online dictionary / offline typo spell-correction fallback (English)
+                    if (entry == null)
+                    {
                         for (int i = candidates.Count - 1; i >= 0; i--)
                         {
                             if (OfflineDictionary.ContainsCjk(candidates[i])) continue;
                             entry = LookupSmartOrProperNoun(candidates[i]);
                             if (entry != null) break;
                         }
+                    }
+                    // 3. Fallback Chinese -> English lookup if not tried first
+                    if (entry == null && !cursorPrimarilyOnCjk)
+                    {
+                        List<string> zhCands = new List<string>();
+                        foreach (string cand in candidates)
+                            if (OfflineDictionary.ContainsCjk(cand)) zhCands.Add(cand);
+                        if (zhCands.Count > 0)
+                            entry = LookupChineseToEnglish(zhCands);
                     }
                 }
                 catch { }
@@ -1829,6 +2413,7 @@ namespace HoverDictApp
                         if (entry != null && _enabled && NativeMethods.GetCursorPos(out cur) &&
                             Math.Abs(cur.X - qx) <= 18 && Math.Abs(cur.Y - qy) <= 18)
                         {
+                            entry.StatusToast = null;
                             _popup.ShowEntry(entry, cur.X, cur.Y);
                             if (_autoSpeak)
                                 _pronouncer.Speak(!string.IsNullOrEmpty(entry.SpeakText) ? entry.SpeakText : entry.Word);
@@ -1872,7 +2457,22 @@ namespace HoverDictApp
                 }
             }
 
-            // 3. Fallback to Google Translate for phrases / slang / longer expressions
+            // 3. Offline core-vocab Chinese->English fallback (works even offline or before Google Translate)
+            for (int i = 0; i < Math.Min(3, zhCandidates.Count); i++)
+            {
+                string zh = zhCandidates[i];
+                if (_dict.ReverseLookupCoreChinese(zh, 1).Count > 0)
+                {
+                    DictEntry localZh = BuildZhToEnEntry(zh, "", "");
+                    if (localZh != null)
+                    {
+                        _onlineCache["zh:" + zh] = localZh;
+                        return localZh;
+                    }
+                }
+            }
+
+            // 4. Fallback to Google Translate for phrases / slang / longer expressions
             string primaryZh = zhCandidates[0];
             DictEntry gt = TryQueryGoogleZhToEn(primaryZh);
             if (gt != null)
@@ -1886,58 +2486,86 @@ namespace HoverDictApp
 
         private DictEntry BuildZhToEnEntry(string zhSource, string rawEnglish, string extraNote)
         {
-            if (string.IsNullOrWhiteSpace(rawEnglish)) return null;
-            string primaryEn = ExtractPrimaryEnglishPhrase(rawEnglish);
-            if (string.IsNullOrWhiteSpace(primaryEn)) return null;
+            List<string> candList = ExtractRankedEnglishCandidates(zhSource, rawEnglish, 3);
+            if (candList.Count == 0) return null;
 
-            // Look up English word in local ECDICT to enrich phonetic & POS if it's a single word
-            string phonetic = "[中→英]";
-            string tags = "";
+            string primaryEn = candList[0];
+            string phonetic = "[中→英: " + zhSource + "]";
             DictEntry localEn = _dict.Lookup(primaryEn);
-            if (localEn != null)
-            {
-                if (!string.IsNullOrEmpty(localEn.Phonetic))
-                    phonetic = localEn.Phonetic;
-                tags = localEn.Tags;
-            }
+            if (localEn != null && !string.IsNullOrEmpty(localEn.Phonetic))
+                phonetic = "/" + localEn.Phonetic + "/  [中→英: " + zhSource + "]";
 
             List<string> lines = new List<string>();
-            lines.Add("中文：" + zhSource);
-            if (!string.IsNullOrEmpty(extraNote) && !string.Equals(extraNote.Trim(), primaryEn, StringComparison.OrdinalIgnoreCase))
-                lines.Add("表达：" + extraNote.Trim());
-            if (localEn != null && !string.IsNullOrEmpty(localEn.Translation))
+            for (int i = 0; i < candList.Count; i++)
             {
-                string firstDef = localEn.Translation.Split('\n')[0].Trim();
-                if (!string.IsNullOrEmpty(firstDef))
-                    lines.Add("释义：" + firstDef);
+                string w = candList[i];
+                DictEntry d = _dict.Lookup(w);
+                if (d != null && !string.IsNullOrEmpty(d.Translation))
+                {
+                    string def = d.Translation.Split('\n')[0].Trim();
+                    if (def.Length > 34) def = def.Substring(0, 34) + "...";
+                    lines.Add((i + 1) + ". " + w + " — " + def);
+                }
+                else
+                {
+                    lines.Add((i + 1) + ". " + w + " — " + zhSource);
+                }
             }
 
+            string hint = "按 " + (candList.Count >= 2 ? "1/2" + (candList.Count >= 3 ? "/3" : "") + " 或 " : "") + "Tab 直接复制英文";
             return new DictEntry
             {
                 Word = primaryEn,
                 SpeakText = primaryEn,
                 Phonetic = phonetic,
                 Translation = string.Join("\n", lines),
-                Tags = tags
+                Tags = hint,
+                CopyCandidates = candList
             };
         }
 
-        private static string ExtractPrimaryEnglishPhrase(string raw)
+        private List<string> ExtractRankedEnglishCandidates(string zhSource, string raw, int maxResults)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return "";
-            // Split by semicolon / comma / slash / newline to pick the cleanest primary English expression
-            string[] parts = raw.Split(new[] { ';', '；', '\n', '|' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string p in parts)
+            List<KeyValuePair<double, string>> pool = new List<KeyValuePair<double, string>>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            List<CoreVocabItem> coreHits = _dict.ReverseLookupCoreChinese(zhSource, 3);
+            for (int i = 0; i < coreHits.Count; i++)
             {
-                string s = Regex.Replace(p, @"\([^)]*\)|\[[^\]]*\]", "").Trim();
-                s = Regex.Replace(s, @"^[a-z]{1,4}\.\s*", "", RegexOptions.IgnoreCase).Trim();
-                s = s.Trim(' ', ',', '.', '"', '\'');
-                if (Regex.IsMatch(s, @"[A-Za-z]{2,}"))
-                    return s;
+                string w = coreHits[i].Word;
+                if (seen.Add(w))
+                    pool.Add(new KeyValuePair<double, string>(12.0 - i * 1.2 + coreHits[i].TagBonus, w));
             }
-            string fallback = Regex.Replace(raw, @"[^A-Za-z0-9'\- ]", " ").Trim();
-            fallback = Regex.Replace(fallback, @"\s+", " ");
-            return fallback;
+
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                string[] parts = raw.Split(new[] { ';', '；', '\n', '|' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int idx = 0; idx < parts.Length; idx++)
+                {
+                    string s = Regex.Replace(parts[idx], @"\([^)]*\)|\[[^\]]*\]", "").Trim();
+                    s = Regex.Replace(s, @"^[a-z]{1,4}\.\s*", "", RegexOptions.IgnoreCase).Trim();
+                    s = s.Trim(' ', ',', '.', '"', '\'');
+                    if (!Regex.IsMatch(s, @"[A-Za-z]{2,}")) continue;
+                    double prio = _dict.GetCoreWordPriority(s);
+                    if (prio < 0) continue;
+                    if (seen.Add(s))
+                        pool.Add(new KeyValuePair<double, string>(8.0 - idx * 0.6 + prio, s));
+                }
+
+                if (pool.Count == 0)
+                {
+                    string fallback = Regex.Replace(raw, @"[^A-Za-z0-9'\- ]", " ").Trim();
+                    fallback = Regex.Replace(fallback, @"\s+", " ");
+                    if (Regex.IsMatch(fallback, @"[A-Za-z]{2,}") && seen.Add(fallback))
+                        pool.Add(new KeyValuePair<double, string>(1.0, fallback));
+                }
+            }
+
+            pool.Sort((a, b) => b.Key.CompareTo(a.Key));
+            List<string> outList = new List<string>();
+            for (int i = 0; i < pool.Count && outList.Count < maxResults; i++)
+                outList.Add(pool[i].Value);
+            return outList;
         }
 
         private DictEntry TryQueryYoudaoZhToEn(string zh)
@@ -2062,8 +2690,14 @@ namespace HoverDictApp
 
                 bool isCapitalized = char.IsUpper(token[0]);
                 DictEntry resolved = TryQueryOnlineSuggest(token, isCapitalized);
-                // ONLY synthesize a fallback [专有名词] card when the word is Capitalized (e.g. "Sangfor", "Mihomo")!
-                // Never show a fake [专有名词] card for all-lowercase OCR misreads like "meanfi"!
+
+                // Offline phonetic + edit-distance spell correction against 15k core high-frequency English words!
+                if (resolved == null)
+                {
+                    resolved = _dict.SuggestSpelling(token, 3);
+                }
+
+                // Synthesize a fallback [专有名词] card ONLY when Capitalized and not matched as a typo
                 if (resolved == null && isCapitalized)
                 {
                     resolved = new DictEntry
@@ -2071,7 +2705,8 @@ namespace HoverDictApp
                         Word = token,
                         SpeakText = token,
                         Phonetic = "[专有名词]",
-                        Translation = "专有名称 / 术语（已为你朗读美式发音）"
+                        Translation = "专有名称 / 术语（已为你朗读美式发音）",
+                        CopyCandidates = new List<string> { token }
                     };
                 }
                 if (resolved != null)
@@ -2192,6 +2827,7 @@ namespace HoverDictApp
         {
             if (disposing)
             {
+                if (_kbHook != IntPtr.Zero) { NativeMethods.UnhookWindowsHookEx(_kbHook); _kbHook = IntPtr.Zero; }
                 NativeMethods.UnregisterHotKey(this.Handle, 9001);
                 if (_timer != null) _timer.Dispose();
                 if (_touchpad != null) _touchpad.Dispose();
@@ -2227,16 +2863,35 @@ namespace HoverDictApp
                     if (args[0] == "--test" && args.Length >= 2)
                     {
                         double ratio = args.Length >= 3 ? double.Parse(args[2]) : 0.3;
-                        foreach (string cand in OfflineDictionary.ExtractCandidatesAtRatio(args[1], ratio))
+                        List<string> cands = OfflineDictionary.ExtractCandidatesAtRatio(args[1], ratio);
+                        foreach (string cand in cands)
                         {
+                            if (OfflineDictionary.ContainsCjk(cand))
+                            {
+                                var zhHits = d.ReverseLookupCoreChinese(cand, 3);
+                                if (zhHits.Count > 0)
+                                {
+                                    List<string> ws = new List<string>();
+                                    foreach (var h in zhHits) ws.Add(h.Word + " (" + h.FirstLine + ")");
+                                    Console.WriteLine("ZH_HIT(" + cand + "): " + string.Join(" | ", ws));
+                                    return;
+                                }
+                                continue;
+                            }
                             DictEntry res = d.Lookup(cand);
                             if (res != null)
                             {
                                 Console.WriteLine("HIT(" + cand + "): " + res.Word + " /" + res.Phonetic + "/ -> " + res.Translation.Replace("\n", " | "));
                                 return;
                             }
+                            DictEntry spell = d.SuggestSpelling(cand, 3);
+                            if (spell != null)
+                            {
+                                Console.WriteLine("SPELL(" + cand + "): " + spell.Word + " " + spell.Phonetic + " -> " + spell.Translation.Replace("\n", " | "));
+                                return;
+                            }
                         }
-                        Console.WriteLine("MISS: " + args[1]);
+                        Console.WriteLine("MISS: " + args[1] + " (cands=" + string.Join(",", cands) + ")");
                     }
                     else
                     {
